@@ -8,6 +8,7 @@ describe("syncTargetsFor", () => {
       "codex",
       "claude",
       "claude-desktop",
+      "agy",
     ]);
   });
 

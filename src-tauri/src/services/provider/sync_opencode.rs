@@ -50,6 +50,7 @@ pub fn target_app(raw: &str) -> Result<AppType, AppError> {
         "codex" => Ok(AppType::Codex),
         "claude" => Ok(AppType::Claude),
         "claude-desktop" => Ok(AppType::ClaudeDesktop),
+        "agy" | "antigravity" | "antigravity-cli" => Ok(AppType::Agy),
         other => Err(AppError::InvalidInput(format!(
             "unsupported sync target '{other}'"
         ))),
@@ -57,7 +58,8 @@ pub fn target_app(raw: &str) -> Result<AppType, AppError> {
 }
 
 /// Apps a card may copy itself into. Claude Code and Claude Desktop are the same gateway in
-/// two shapes, so they can be copied into each other; OpenCode feeds all of them.
+/// two shapes, so they can be copied into each other; OpenCode feeds all of them, Antigravity
+/// included.
 pub fn available_targets(source: AppType) -> &'static [AppType] {
     match source {
         AppType::OpenCode => &[
@@ -65,6 +67,7 @@ pub fn available_targets(source: AppType) -> &'static [AppType] {
             AppType::Codex,
             AppType::Claude,
             AppType::ClaudeDesktop,
+            AppType::Agy,
         ],
         AppType::Claude => &[AppType::ClaudeDesktop],
         AppType::ClaudeDesktop => &[AppType::Claude],
@@ -159,6 +162,7 @@ fn sync_provider(
         AppType::Codex => sync_codex(state, source_app, source, &mut one),
         AppType::ClaudeDesktop => sync_desktop(state, source_app, source, &mut one),
         AppType::Claude => sync_claude(state, source_app, source, &mut one),
+        AppType::Agy => sync_agy(state, source_app, source, &mut one),
         _ => Err(AppError::InvalidInput(format!(
             "app '{}' is not a sync target",
             target.as_str()
@@ -738,7 +742,10 @@ fn claude_provider(view: &SourceView) -> Result<Provider, AppError> {
         if models.len() > 1 {
             let alias = |offset: usize| models[offset % models.len()].clone();
             env.insert("ANTHROPIC_DEFAULT_HAIKU_MODEL".to_string(), json!(alias(1)));
-            env.insert("ANTHROPIC_DEFAULT_SONNET_MODEL".to_string(), json!(alias(2)));
+            env.insert(
+                "ANTHROPIC_DEFAULT_SONNET_MODEL".to_string(),
+                json!(alias(2)),
+            );
             env.insert("ANTHROPIC_DEFAULT_OPUS_MODEL".to_string(), json!(alias(3)));
         }
     }
@@ -779,6 +786,137 @@ fn sync_claude(
         None => {
             let provider = claude_provider(&view)?;
             ProviderService::add(state, AppType::Claude, provider, false)?;
+            report.created.push(view.name.clone());
+        }
+    }
+    Ok(())
+}
+
+/// Antigravity's gateway speaks either the Gemini wire format or the OpenAI one. An Anthropic
+/// relay has no equivalent there, so those rows are refused instead of half-converted.
+fn agy_wire_protocol(npm: &str) -> Option<&'static str> {
+    match npm {
+        "@ai-sdk/openai" | "@ai-sdk/openai-compatible" => Some("openai"),
+        "@ai-sdk/google" => Some("genai"),
+        _ => None,
+    }
+}
+
+/// Reasoning levels Antigravity publishes as `<model>@effort-<level>` variants in route mode.
+const AGY_EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// Build the Antigravity card: `env` carries key and address, `gateway` carries the wire
+/// protocol plus the model table `~/.gemini/config/config.json` wants.
+fn agy_provider(view: &SourceView) -> Result<Provider, AppError> {
+    let wire = agy_wire_protocol(&view.npm).ok_or_else(|| {
+        AppError::InvalidInput(format!(
+            "Antigravity cannot route npm package '{}' of '{}'",
+            view.npm, view.name
+        ))
+    })?;
+    if view.models.is_empty() {
+        return Err(AppError::InvalidInput(format!(
+            "'{}' has no models to copy",
+            view.name
+        )));
+    }
+
+    let ids: Vec<String> = view.models.iter().map(|(id, _)| id.clone()).collect();
+    let mut model_options = Map::new();
+    for (id, model) in &view.models {
+        let mut options = Map::new();
+        let label = model
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && *name != id.as_str());
+        if let Some(label) = label {
+            options.insert("displayName".to_string(), json!(label));
+        }
+        if let Some(limit) = model.get("limit") {
+            if let Some(context) = limit.get("context").and_then(Value::as_u64) {
+                options.insert("maxTokens".to_string(), json!(context));
+            }
+            if let Some(output) = limit.get("output").and_then(Value::as_u64) {
+                options.insert("maxOutputTokens".to_string(), json!(output));
+            }
+        }
+        let images = model
+            .get("modalities")
+            .and_then(|modalities| modalities.get("input"))
+            .and_then(Value::as_array)
+            .is_some_and(|inputs| inputs.iter().any(|input| input.as_str() == Some("image")));
+        if images {
+            options.insert("supportsImages".to_string(), json!(true));
+        }
+        let levels: Vec<&str> = model
+            .get("variants")
+            .and_then(Value::as_object)
+            .map(|variants| {
+                variants
+                    .keys()
+                    .filter(|level| AGY_EFFORT_LEVELS.contains(&level.as_str()))
+                    .map(String::as_str)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !levels.is_empty() {
+            options.insert("effortVariants".to_string(), json!(levels));
+        }
+        if !options.is_empty() {
+            model_options.insert(id.clone(), Value::Object(options));
+        }
+    }
+
+    let mut gateway = Map::new();
+    gateway.insert("wireProtocol".to_string(), json!(wire));
+    gateway.insert("models".to_string(), json!(ids));
+    gateway.insert("defaultModel".to_string(), json!(ids[0]));
+    if !model_options.is_empty() {
+        gateway.insert("modelOptions".to_string(), Value::Object(model_options));
+    }
+
+    let mut provider = Provider::with_id(
+        uuid::Uuid::new_v4().to_string(),
+        view.name.clone(),
+        json!({
+            "env": {
+                "GEMINI_API_KEY": view.api_key,
+                "GOOGLE_GEMINI_BASE_URL": view.base_url,
+            },
+            "gateway": Value::Object(gateway),
+        }),
+        Some(view.base_url.clone()),
+    );
+    provider.meta = Some(ProviderMeta {
+        endpoint_auto_select: Some(true),
+        ..Default::default()
+    });
+    Ok(provider)
+}
+
+fn sync_agy(
+    state: &AppState,
+    source_app: AppType,
+    source: &Provider,
+    report: &mut SyncReport,
+) -> Result<(), AppError> {
+    let view = source_view(source_app, source)?;
+    let existing = ProviderService::list(state, AppType::Agy)?
+        .into_values()
+        .find(|provider| provider.name.eq_ignore_ascii_case(&view.name));
+
+    match existing {
+        Some(current) => {
+            let id = current.id.clone();
+            let mut provider = agy_provider(&view)?;
+            provider.id = id.clone();
+            ProviderService::update(state, AppType::Agy, Some(&id), provider)?;
+            report.updated.push(view.name.clone());
+        }
+        None => {
+            let provider = agy_provider(&view)?;
+            ProviderService::add(state, AppType::Agy, provider, false)?;
             report.created.push(view.name.clone());
         }
     }
@@ -1146,7 +1284,43 @@ mod tests {
         assert!(ensure_target(AppType::OpenCode, AppType::Claude).is_ok());
         assert!(ensure_target(AppType::Claude, AppType::ClaudeDesktop).is_ok());
         assert!(ensure_target(AppType::ClaudeDesktop, AppType::Claude).is_ok());
+        assert!(ensure_target(AppType::OpenCode, AppType::Agy).is_ok());
         assert!(ensure_target(AppType::Claude, AppType::Dsh).is_err());
         assert!(ensure_target(AppType::Codex, AppType::Claude).is_err());
+    }
+
+    #[test]
+    fn agy_row_hands_the_relay_to_the_gemini_gateway() {
+        let source = opencode_provider("@ai-sdk/openai-compatible");
+        let view = SourceView::of(&source).unwrap();
+        let row = agy_provider(&view).unwrap();
+        assert_eq!(
+            row.settings_config["env"]["GEMINI_API_KEY"],
+            json!("sk-test")
+        );
+        assert_eq!(
+            row.settings_config["env"]["GOOGLE_GEMINI_BASE_URL"],
+            json!("https://api.example.com/v1")
+        );
+        assert_eq!(
+            row.settings_config["gateway"]["wireProtocol"],
+            json!("openai")
+        );
+        assert_eq!(row.settings_config["gateway"]["models"], json!(["model-a"]));
+        assert_eq!(
+            row.settings_config["gateway"]["defaultModel"],
+            json!("model-a")
+        );
+        let options = &row.settings_config["gateway"]["modelOptions"]["model-a"];
+        assert_eq!(options["maxTokens"], json!(200000));
+        assert_eq!(options["maxOutputTokens"], json!(64000));
+        assert_eq!(options["supportsImages"], json!(true));
+    }
+
+    #[test]
+    fn agy_row_rejects_anthropic_relays() {
+        let source = opencode_provider("@ai-sdk/anthropic");
+        let view = SourceView::of(&source).unwrap();
+        assert!(agy_provider(&view).is_err());
     }
 }

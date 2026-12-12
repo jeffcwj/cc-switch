@@ -19,6 +19,7 @@ const SYNC_TARGETS: Partial<Record<AppId, SyncTargetOption[]>> = {
     { target: "codex", labelKey: "provider.syncToCodex" },
     { target: "claude", labelKey: "provider.syncToClaude" },
     { target: "claude-desktop", labelKey: "provider.syncToClaudeDesktop" },
+    { target: "agy", labelKey: "provider.syncToAgy" },
   ],
   claude: [
     { target: "claude-desktop", labelKey: "provider.syncToClaudeDesktop" },
