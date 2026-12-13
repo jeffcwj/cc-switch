@@ -399,7 +399,9 @@
     "editCurrentNoticeFileEnd": " に書き込まれ、次のリクエストから反映されます。",
     "editCurrentNotice": "使用中のプロバイダーです。保存するとすぐに反映され、次のリクエストから新しい設定が使われます。",
     "syncToAgy": "Antigravity",
-    "syncAllToAgy": "すべて Antigravity に同期"
+    "syncAllToAgy": "すべて Antigravity に同期",
+    "syncToOpenCode": "OpenCode",
+    "syncAllToOpenCode": "すべて OpenCode に同期"
   },
   "claudeCode": {
     "needsRouting": "ルーティングが必要"

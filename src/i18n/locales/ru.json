@@ -399,7 +399,9 @@
     "syncNothing": "Синхронизировать нечего — всё уже актуально",
     "syncFailed": "Не удалось синхронизировать",
     "syncToAgy": "Antigravity",
-    "syncAllToAgy": "Синхронизировать всё в Antigravity"
+    "syncAllToAgy": "Синхронизировать всё в Antigravity",
+    "syncToOpenCode": "OpenCode",
+    "syncAllToOpenCode": "Синхронизировать всё в OpenCode"
   },
   "claudeCode": {
     "needsRouting": "Требуется маршрутизация"

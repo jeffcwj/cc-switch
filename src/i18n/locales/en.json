@@ -399,7 +399,9 @@
     "editCurrentNoticeFileEnd": " right away; the next request uses it.",
     "editCurrentNotice": "This is the provider in use. Saving takes effect right away; the next request uses the new settings.",
     "syncToAgy": "Antigravity",
-    "syncAllToAgy": "Sync all to Antigravity"
+    "syncAllToAgy": "Sync all to Antigravity",
+    "syncToOpenCode": "OpenCode",
+    "syncAllToOpenCode": "Sync all to OpenCode"
   },
   "claudeCode": {
     "needsRouting": "Needs Routing"

@@ -399,7 +399,9 @@
     "editCurrentNoticeFileEnd": "，下一次請求生效。",
     "editCurrentNotice": "這是正在使用的供應商。儲存後立即生效，下一次請求就用新的設定。",
     "syncToAgy": "Antigravity",
-    "syncAllToAgy": "全部同步到 Antigravity"
+    "syncAllToAgy": "全部同步到 Antigravity",
+    "syncToOpenCode": "OpenCode",
+    "syncAllToOpenCode": "全部同步到 OpenCode"
   },
   "claudeCode": {
     "needsRouting": "需要路由"

@@ -399,7 +399,9 @@
     "syncNothing": "동기화할 공급자가 없습니다",
     "syncFailed": "동기화에 실패했습니다",
     "syncToAgy": "Antigravity",
-    "syncAllToAgy": "모두 Antigravity로 동기화"
+    "syncAllToAgy": "모두 Antigravity로 동기화",
+    "syncToOpenCode": "OpenCode",
+    "syncAllToOpenCode": "모두 OpenCode로 동기화"
   },
   "claudeCode": {
     "needsRouting": "라우팅 필요"

@@ -399,7 +399,9 @@
     "editCurrentNoticeFileEnd": "，下一次请求生效。",
     "editCurrentNotice": "这是正在使用的供应商。保存后立即生效，下一次请求就用新的设置。",
     "syncToAgy": "Antigravity",
-    "syncAllToAgy": "全部同步到 Antigravity"
+    "syncAllToAgy": "全部同步到 Antigravity",
+    "syncToOpenCode": "OpenCode",
+    "syncAllToOpenCode": "全部同步到 OpenCode"
   },
   "claudeCode": {
     "needsRouting": "需要路由"

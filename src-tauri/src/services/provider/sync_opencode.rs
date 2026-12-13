@@ -46,6 +46,7 @@ impl SyncReport {
 /// Sync targets exposed by the OpenCode card and the page-level action.
 pub fn target_app(raw: &str) -> Result<AppType, AppError> {
     match raw {
+        "opencode" => Ok(AppType::OpenCode),
         "dsh" => Ok(AppType::Dsh),
         "codex" => Ok(AppType::Codex),
         "claude" => Ok(AppType::Claude),
@@ -57,22 +58,29 @@ pub fn target_app(raw: &str) -> Result<AppType, AppError> {
     }
 }
 
-/// Apps a card may copy itself into. Claude Code and Claude Desktop are the same gateway in
-/// two shapes, so they can be copied into each other; OpenCode feeds all of them, Antigravity
-/// included.
-pub fn available_targets(source: AppType) -> &'static [AppType] {
-    match source {
-        AppType::OpenCode => &[
-            AppType::Dsh,
-            AppType::Codex,
-            AppType::Claude,
-            AppType::ClaudeDesktop,
-            AppType::Agy,
-        ],
-        AppType::Claude => &[AppType::ClaudeDesktop],
-        AppType::ClaudeDesktop => &[AppType::Claude],
-        _ => &[],
+/// Apps that take part in provider copying. Every one of them can hand a provider to any of
+/// the others; whether a given pair converts depends on the wire format, and an incompatible
+/// pair lands in `skipped` with the reason instead of being silently dropped.
+const SYNC_APPS: [AppType; 6] = [
+    AppType::OpenCode,
+    AppType::Codex,
+    AppType::Dsh,
+    AppType::Claude,
+    AppType::ClaudeDesktop,
+    AppType::Agy,
+];
+
+/// Every other sync app. The card menu is built straight from this, so all six apps offer the
+/// same five targets. Apps outside the list (Gemini, OpenClaw, …) get none.
+pub fn available_targets(source: AppType) -> Vec<AppType> {
+    if !SYNC_APPS.contains(&source) {
+        return Vec::new();
     }
+    SYNC_APPS
+        .iter()
+        .copied()
+        .filter(|app| *app != source)
+        .collect()
 }
 
 fn ensure_target(source: AppType, target: AppType) -> Result<(), AppError> {
@@ -131,8 +139,8 @@ pub fn sync_all(
         }
         _ => ProviderService::list(state, source_app)?
             .into_values()
-            // The official card carries no gateway `env`; there is nothing to copy.
-            .filter(|provider| provider.settings_config.get("env").is_some())
+            // 官方卡后面没有中转端点，`source_view` 会拒绝它并落进 skipped；其余都算候选。
+            .filter(|provider| !provider.name.to_lowercase().contains("official"))
             .collect(),
     };
 
@@ -163,6 +171,7 @@ fn sync_provider(
         AppType::ClaudeDesktop => sync_desktop(state, source_app, source, &mut one),
         AppType::Claude => sync_claude(state, source_app, source, &mut one),
         AppType::Agy => sync_agy(state, source_app, source, &mut one),
+        AppType::OpenCode => sync_into_opencode(state, source_app, source, &mut one),
         _ => Err(AppError::InvalidInput(format!(
             "app '{}' is not a sync target",
             target.as_str()
@@ -307,10 +316,306 @@ fn source_view(app: AppType, source: &Provider) -> Result<SourceView, AppError> 
                 .map(|id| (id, Value::Null))
                 .collect(),
         ),
+        AppType::Dsh => dsh_source_view(source),
+        AppType::Codex => codex_source_view(source),
+        AppType::Agy => agy_source_view(source),
         other => Err(AppError::InvalidInput(format!(
             "app '{}' is not a sync source",
             other.as_str()
         ))),
+    }
+}
+
+/// Reasoning levels OpenCode publishes as `variants`. DSH's `reasoningEfforts` uses the same
+/// names plus `off`, which is not a variant.
+const VARIANT_LEVELS: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// Copy one model of a foreign row into OpenCode's model shape, so every downstream builder
+/// (`dsh_provider`, `codex_provider`, `agy_provider`, …) reads the same keys.
+fn model_as_opencode(model: &Value) -> Value {
+    let mut out = Map::new();
+    if let Some(name) = model
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+    {
+        out.insert("name".into(), json!(name));
+    }
+    let mut limit = Map::new();
+    if let Some(context) = model.pointer("/limit/context").and_then(Value::as_u64) {
+        limit.insert("context".into(), json!(context));
+    }
+    if let Some(output) = model.pointer("/limit/output").and_then(Value::as_u64) {
+        limit.insert("output".into(), json!(output));
+    }
+    if !limit.is_empty() {
+        out.insert("limit".into(), Value::Object(limit));
+    }
+    if let Some(input) = model
+        .pointer("/modalities/input")
+        .and_then(Value::as_array)
+        .cloned()
+    {
+        out.insert("modalities".into(), json!({ "input": input }));
+    }
+    if let Some(variants) = model.get("variants").and_then(Value::as_object) {
+        out.insert("variants".into(), Value::Object(variants.clone()));
+        out.insert("reasoning".into(), json!(true));
+    } else if let Some(efforts) = model.get("reasoningEfforts").and_then(Value::as_object) {
+        // DSH 原生认 `reasoningEfforts`，OpenCode 认 `variants`；`off` 不是档位。
+        let variants: Map<String, Value> = efforts
+            .iter()
+            .filter(|(level, value)| level.as_str() != "off" && value.is_string())
+            .map(|(level, _)| (level.clone(), json!({ "reasoningEffort": level })))
+            .collect();
+        if !variants.is_empty() {
+            out.insert("variants".into(), Value::Object(variants));
+            out.insert("reasoning".into(), json!(true));
+        }
+    } else if model.get("reasoning").and_then(Value::as_bool) == Some(false) {
+        out.insert("reasoning".into(), json!(false));
+    }
+    Value::Object(out)
+}
+
+/// The `npm` family a DSH row's `api` field stands for.
+fn npm_for_dsh_api(api: &str) -> Option<&'static str> {
+    match api {
+        "openai-completions" => Some("@ai-sdk/openai-compatible"),
+        "openai-responses" => Some("@ai-sdk/openai"),
+        "anthropic-messages" => Some("@ai-sdk/anthropic"),
+        _ => None,
+    }
+}
+
+fn dsh_source_view(source: &Provider) -> Result<SourceView, AppError> {
+    let config = &source.settings_config;
+    let api = config
+        .get("api")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let npm = npm_for_dsh_api(&api).ok_or_else(|| {
+        AppError::InvalidInput(format!(
+            "DeepSeek Harness provider '{}' speaks '{}', which has no npm family",
+            source.name, api
+        ))
+    })?;
+    let base_url = config
+        .pointer("/options/baseURL")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    let api_key = config
+        .pointer("/options/apiKey")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if base_url.is_empty() || api_key.is_empty() {
+        return Err(AppError::InvalidInput(format!(
+            "DeepSeek Harness provider '{}' has no baseURL or apiKey",
+            source.name
+        )));
+    }
+    let models = config
+        .get("models")
+        .and_then(Value::as_object)
+        .map(|models| {
+            models
+                .iter()
+                .map(|(id, model)| (id.clone(), model_as_opencode(model)))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(SourceView {
+        key: source.id.clone(),
+        name: provider_label(source),
+        npm: npm.to_string(),
+        base_url,
+        api_key,
+        models,
+    })
+}
+
+fn agy_source_view(source: &Provider) -> Result<SourceView, AppError> {
+    let config = &source.settings_config;
+    let wire = config
+        .pointer("/gateway/wireProtocol")
+        .and_then(Value::as_str)
+        .unwrap_or("genai");
+    let npm = match wire {
+        "openai" => "@ai-sdk/openai-compatible",
+        "genai" => "@ai-sdk/google",
+        other => {
+            return Err(AppError::InvalidInput(format!(
+                "Antigravity provider '{}' speaks '{}', which has no npm family",
+                source.name, other
+            )))
+        }
+    };
+    let base_url = env_text(source, "GOOGLE_GEMINI_BASE_URL")
+        .map(|url| url.trim_end_matches('/').to_string())
+        .ok_or_else(|| {
+            AppError::InvalidInput(format!(
+                "Antigravity provider '{}' has no GOOGLE_GEMINI_BASE_URL",
+                source.name
+            ))
+        })?;
+    let api_key = env_text(source, "GEMINI_API_KEY").ok_or_else(|| {
+        AppError::InvalidInput(format!(
+            "Antigravity provider '{}' has no GEMINI_API_KEY",
+            source.name
+        ))
+    })?;
+    let options = config
+        .get("gateway")
+        .and_then(|gateway| gateway.get("modelOptions"));
+    let mut models = Vec::new();
+    for id in config
+        .pointer("/gateway/models")
+        .and_then(Value::as_array)
+        .map(|ids| ids.iter().filter_map(Value::as_str).collect::<Vec<_>>())
+        .unwrap_or_default()
+    {
+        let mut model = Map::new();
+        let entry = options.and_then(|options| options.get(id));
+        if let Some(name) = entry
+            .and_then(|entry| entry.get("displayName"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            model.insert("name".into(), json!(name));
+        }
+        let mut limit = Map::new();
+        if let Some(context) = entry
+            .and_then(|entry| entry.get("maxTokens"))
+            .and_then(Value::as_u64)
+        {
+            limit.insert("context".into(), json!(context));
+        }
+        if let Some(output) = entry
+            .and_then(|entry| entry.get("maxOutputTokens"))
+            .and_then(Value::as_u64)
+        {
+            limit.insert("output".into(), json!(output));
+        }
+        if !limit.is_empty() {
+            model.insert("limit".into(), Value::Object(limit));
+        }
+        if entry
+            .and_then(|entry| entry.get("supportsImages"))
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            model.insert("modalities".into(), json!({ "input": ["text", "image"] }));
+        }
+        if let Some(levels) = entry
+            .and_then(|entry| entry.get("effortVariants"))
+            .and_then(Value::as_array)
+        {
+            let variants: Map<String, Value> = levels
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|level| VARIANT_LEVELS.contains(level))
+                .map(|level| (level.to_string(), json!({ "reasoningEffort": level })))
+                .collect();
+            if !variants.is_empty() {
+                model.insert("variants".into(), Value::Object(variants));
+                model.insert("reasoning".into(), json!(true));
+            }
+        }
+        models.push((id.to_string(), Value::Object(model)));
+    }
+    Ok(SourceView {
+        key: source.id.clone(),
+        name: provider_label(source),
+        npm: npm.to_string(),
+        base_url,
+        api_key,
+        models,
+    })
+}
+
+fn codex_source_view(source: &Provider) -> Result<SourceView, AppError> {
+    let config = &source.settings_config;
+    let text = config
+        .get("config")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let document: toml::Value = toml::from_str(text).map_err(|error| {
+        AppError::InvalidInput(format!(
+            "Codex provider '{}' has an unreadable config: {error}",
+            source.name
+        ))
+    })?;
+    let route = document
+        .get("model_providers")
+        .and_then(|providers| providers.get("custom"));
+    let base_url = route
+        .and_then(|route| route.get("base_url"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    let wire = route
+        .and_then(|route| route.get("wire_api"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or_default();
+    let api_key = config
+        .pointer("/auth/OPENAI_API_KEY")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if base_url.is_empty() || api_key.is_empty() {
+        return Err(AppError::InvalidInput(format!(
+            "Codex provider '{}' has no custom base_url or OPENAI_API_KEY",
+            source.name
+        )));
+    }
+    let npm = match wire {
+        "responses" => "@ai-sdk/openai",
+        "chat" => "@ai-sdk/openai-compatible",
+        other => {
+            return Err(AppError::InvalidInput(format!(
+                "Codex provider '{}' speaks '{}', which has no npm family",
+                source.name, other
+            )))
+        }
+    };
+    let mut models = Vec::new();
+    for key in ["model", "review_model"] {
+        if let Some(model) = document.get(key).and_then(toml::Value::as_str) {
+            let model = model.trim();
+            if !model.is_empty() && !models.iter().any(|(id, _)| id == model) {
+                models.push((model.to_string(), json!({ "name": model })));
+            }
+        }
+    }
+    Ok(SourceView {
+        key: source.id.clone(),
+        name: provider_label(source),
+        npm: npm.to_string(),
+        base_url,
+        api_key,
+        models,
+    })
+}
+
+/// The card name, falling back to the row id.
+fn provider_label(source: &Provider) -> String {
+    let name = source.name.trim();
+    if name.is_empty() {
+        source.id.clone()
+    } else {
+        name.to_string()
     }
 }
 
@@ -923,6 +1228,75 @@ fn sync_agy(
     Ok(())
 }
 
+/// Build an OpenCode row: the npm family plus base URL, key and model table
+/// `opencode.json` wants. `setCacheKey` matches what the OpenCode presets ship with.
+fn opencode_card(view: &SourceView) -> Result<Provider, AppError> {
+    if view.models.is_empty() {
+        return Err(AppError::InvalidInput(format!(
+            "'{}' has no models to copy",
+            view.name
+        )));
+    }
+    let mut models = Map::new();
+    for (id, model) in &view.models {
+        let entry = if model.is_object() {
+            model.clone()
+        } else {
+            json!({ "name": id })
+        };
+        models.insert(id.clone(), entry);
+    }
+    let mut provider = Provider::with_id(
+        uuid::Uuid::new_v4().to_string(),
+        view.name.clone(),
+        json!({
+            "npm": view.npm,
+            "name": view.name,
+            "options": {
+                "baseURL": view.base_url,
+                "apiKey": view.api_key,
+                "setCacheKey": true,
+            },
+            "models": Value::Object(models),
+        }),
+        Some(view.base_url.clone()),
+    );
+    provider.meta = Some(ProviderMeta {
+        endpoint_auto_select: Some(true),
+        ..Default::default()
+    });
+    Ok(provider)
+}
+
+fn sync_into_opencode(
+    state: &AppState,
+    source_app: AppType,
+    source: &Provider,
+    report: &mut SyncReport,
+) -> Result<(), AppError> {
+    let view = source_view(source_app, source)?;
+    let existing = ProviderService::list(state, AppType::OpenCode)?
+        .into_iter()
+        .find(|(_, provider)| provider.name.eq_ignore_ascii_case(&view.name))
+        .map(|(key, _)| key);
+
+    match existing {
+        Some(key) => {
+            let mut provider = opencode_card(&view)?;
+            provider.id = key.clone();
+            ProviderService::update(state, AppType::OpenCode, Some(&key), provider)?;
+            report.updated.push(view.name.clone());
+        }
+        None => {
+            let provider = opencode_card(&view)?;
+            // OpenCode keeps every row in its own config file, so a new card goes live at once.
+            ProviderService::add(state, AppType::OpenCode, provider, true)?;
+            report.created.push(view.name.clone());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1281,12 +1655,124 @@ mod tests {
 
     #[test]
     fn sync_pairs_stay_inside_the_shipped_matrix() {
-        assert!(ensure_target(AppType::OpenCode, AppType::Claude).is_ok());
-        assert!(ensure_target(AppType::Claude, AppType::ClaudeDesktop).is_ok());
-        assert!(ensure_target(AppType::ClaudeDesktop, AppType::Claude).is_ok());
-        assert!(ensure_target(AppType::OpenCode, AppType::Agy).is_ok());
-        assert!(ensure_target(AppType::Claude, AppType::Dsh).is_err());
-        assert!(ensure_target(AppType::Codex, AppType::Claude).is_err());
+        // 六个应用两两互通：每个都给出另外五个目标，谁也不指向自己。
+        for app in SYNC_APPS {
+            let targets = available_targets(app);
+            assert_eq!(targets.len(), SYNC_APPS.len() - 1);
+            assert!(!targets.contains(&app));
+            for target in targets {
+                assert!(ensure_target(app, target).is_ok());
+            }
+        }
+        // 不在同步名单里的应用没有目标。
+        assert!(available_targets(AppType::Gemini).is_empty());
+        assert!(ensure_target(AppType::Gemini, AppType::OpenCode).is_err());
+    }
+
+    #[test]
+    fn dsh_row_feeds_the_opencode_card() {
+        let source = Provider::with_id(
+            "opencode-go".to_string(),
+            "OpenCode Go".to_string(),
+            json!({
+                "name": "OpenCode Go",
+                "api": "openai-completions",
+                "options": { "baseURL": "https://gateway.example/v1/", "apiKey": "sk-dsh" },
+                "models": {
+                    "deepseek-v4.1-flash": {
+                        "name": "DeepSeek V4.1 Flash",
+                        "limit": { "context": 128000, "output": 8192 },
+                        "modalities": { "input": ["text", "image"] },
+                        "reasoning": true,
+                        "reasoningEfforts": { "off": null, "low": "low", "high": "high" }
+                    }
+                }
+            }),
+            None,
+        );
+        let view = source_view(AppType::Dsh, &source).unwrap();
+        assert_eq!(view.npm, "@ai-sdk/openai-compatible");
+        assert_eq!(view.base_url, "https://gateway.example/v1");
+        assert_eq!(view.api_key, "sk-dsh");
+        let model = &view.models[0].1;
+        assert_eq!(model["name"], json!("DeepSeek V4.1 Flash"));
+        assert_eq!(model["limit"]["context"], json!(128000));
+        assert_eq!(model["modalities"]["input"], json!(["text", "image"]));
+        // off 不是档位，不能被当成 variant 带出去。
+        assert_eq!(
+            model["variants"]["high"],
+            json!({ "reasoningEffort": "high" })
+        );
+        assert!(model["variants"]["off"].is_null());
+
+        let row = opencode_card(&view).unwrap();
+        assert_eq!(
+            row.settings_config["npm"],
+            json!("@ai-sdk/openai-compatible")
+        );
+        assert_eq!(row.settings_config["options"]["setCacheKey"], json!(true));
+        assert_eq!(
+            row.settings_config["models"]["deepseek-v4.1-flash"]["limit"]["output"],
+            json!(8192)
+        );
+    }
+
+    #[test]
+    fn codex_row_feeds_the_opencode_card() {
+        let source = Provider::with_id(
+            "codex-relay".to_string(),
+            "Codex Relay".to_string(),
+            json!({
+                "auth": { "OPENAI_API_KEY": "sk-codex" },
+                "config": "model = \"gpt-5.6-sol\"\nmodel_provider = \"custom\"\n\n[model_providers.custom]\nname = \"custom\"\nwire_api = \"responses\"\nbase_url = \"https://relay.example/v1\"\n"
+            }),
+            None,
+        );
+        let view = source_view(AppType::Codex, &source).unwrap();
+        assert_eq!(view.npm, "@ai-sdk/openai");
+        assert_eq!(view.base_url, "https://relay.example/v1");
+        assert_eq!(view.api_key, "sk-codex");
+        assert_eq!(view.models[0].0, "gpt-5.6-sol");
+    }
+
+    #[test]
+    fn agy_row_feeds_the_opencode_card() {
+        let source = Provider::with_id(
+            "agy-relay".to_string(),
+            "Agy Relay".to_string(),
+            json!({
+                "env": {
+                    "GEMINI_API_KEY": "sk-agy",
+                    "GOOGLE_GEMINI_BASE_URL": "https://agy.example/v1"
+                },
+                "gateway": {
+                    "wireProtocol": "openai",
+                    "models": ["gpt-5.6-sol"],
+                    "defaultModel": "gpt-5.6-sol",
+                    "modelOptions": {
+                        "gpt-5.6-sol": {
+                            "displayName": "GPT 5.6 Sol",
+                            "maxTokens": 272000,
+                            "maxOutputTokens": 128000,
+                            "supportsImages": true,
+                            "effortVariants": ["low", "high"]
+                        }
+                    }
+                }
+            }),
+            None,
+        );
+        let view = source_view(AppType::Agy, &source).unwrap();
+        assert_eq!(view.npm, "@ai-sdk/openai-compatible");
+        let model = &view.models[0].1;
+        assert_eq!(model["name"], json!("GPT 5.6 Sol"));
+        assert_eq!(model["limit"]["context"], json!(272000));
+        assert_eq!(model["limit"]["output"], json!(128000));
+        assert_eq!(model["modalities"]["input"], json!(["text", "image"]));
+        assert_eq!(
+            model["variants"]["high"],
+            json!({ "reasoningEffort": "high" })
+        );
     }
 
     #[test]

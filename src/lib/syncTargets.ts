@@ -8,25 +8,34 @@ export interface SyncTargetOption {
 }
 
 /**
- * 卡片可以把供应商复制到哪些应用。
- *
- * OpenCode 能喂给所有下游；Claude Code 和 Claude Desktop 是同一个网关的两种形态，
- * 可以互相复制（只有这两家互为来源，避免出现没人验证过的组合）。
+ * 参与「同步到」的应用。卡片菜单就是照这张表生成的，所以这六个应用两两互通，
+ * 谁都给另外五个当目标。协议对不上时（比如把 Anthropic 中转塞进 Codex）转换会失败，
+ * 进「跳过」提示，而不是悄悄丢掉。
  */
-const SYNC_TARGETS: Partial<Record<AppId, SyncTargetOption[]>> = {
-  opencode: [
-    { target: "dsh", labelKey: "provider.syncToDsh" },
-    { target: "codex", labelKey: "provider.syncToCodex" },
-    { target: "claude", labelKey: "provider.syncToClaude" },
-    { target: "claude-desktop", labelKey: "provider.syncToClaudeDesktop" },
-    { target: "agy", labelKey: "provider.syncToAgy" },
-  ],
-  claude: [
-    { target: "claude-desktop", labelKey: "provider.syncToClaudeDesktop" },
-  ],
-  "claude-desktop": [{ target: "claude", labelKey: "provider.syncToClaude" }],
+const SYNC_APPS: SyncTargetApp[] = [
+  "opencode",
+  "codex",
+  "dsh",
+  "claude",
+  "claude-desktop",
+  "agy",
+];
+
+const LABEL_KEYS: Record<SyncTargetApp, string> = {
+  opencode: "provider.syncToOpenCode",
+  codex: "provider.syncToCodex",
+  dsh: "provider.syncToDsh",
+  claude: "provider.syncToClaude",
+  "claude-desktop": "provider.syncToClaudeDesktop",
+  agy: "provider.syncToAgy",
 };
 
 export function syncTargetsFor(appId: AppId): SyncTargetOption[] {
-  return SYNC_TARGETS[appId] ?? [];
+  if (!SYNC_APPS.includes(appId as SyncTargetApp)) {
+    return [];
+  }
+  return SYNC_APPS.filter((target) => target !== appId).map((target) => ({
+    target,
+    labelKey: LABEL_KEYS[target],
+  }));
 }

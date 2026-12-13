@@ -399,7 +399,9 @@
     "editCurrentNoticeFileEnd": "hemen; sonraki istek bunu kullanır.",
     "editCurrentNotice": "Bu, kullanımda olan sağlayıcıdır. Kaydetme hemen etkili olur; sonraki istek yeni ayarları kullanır.",
     "syncToAgy": "Antigravity",
-    "syncAllToAgy": "Tümünü Antigravity'a aktar"
+    "syncAllToAgy": "Tümünü Antigravity'a aktar",
+    "syncToOpenCode": "OpenCode",
+    "syncAllToOpenCode": "Tümünü OpenCode'a aktar"
   },
   "claudeCode": {
     "needsRouting": "Yönlendirme Gerekiyor"

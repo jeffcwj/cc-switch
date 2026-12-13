@@ -399,7 +399,9 @@
     "syncNothing": "Nichts zu synchronisieren — bereits aktuell",
     "syncFailed": "Synchronisierung fehlgeschlagen",
     "syncToAgy": "Antigravity",
-    "syncAllToAgy": "Alle zu Antigravity synchronisieren"
+    "syncAllToAgy": "Alle zu Antigravity synchronisieren",
+    "syncToOpenCode": "OpenCode",
+    "syncAllToOpenCode": "Alle zu OpenCode synchronisieren"
   },
   "claudeCode": {
     "needsRouting": "Routing erforderlich"

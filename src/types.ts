@@ -48,8 +48,14 @@ export interface CustomEndpoint {
   lastUsed?: number;
 }
 
-/** 可以把 OpenCode 供应商同步过去的应用 */
-export type SyncTargetApp = "dsh" | "codex" | "claude" | "claude-desktop" | "agy";
+/** 可以把供应商同步过去的应用（六个应用两两互通） */
+export type SyncTargetApp =
+  | "opencode"
+  | "dsh"
+  | "codex"
+  | "claude"
+  | "claude-desktop"
+  | "agy";
 
 /** 目标应用装不下的供应商，连同原因一起回报给界面 */
 export interface SyncSkip {
